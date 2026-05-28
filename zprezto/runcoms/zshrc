@@ -1,0 +1,770 @@
+# Source Prezto.
+if [[ -s "${ZDOTDIR:-$HOME}/.zprezto/init.zsh" ]]; then
+  source "${ZDOTDIR:-$HOME}/.zprezto/init.zsh"
+fi
+
+# ------------------------------
+# History behavior (fast + sane)
+# ------------------------------
+setopt inc_append_history
+setopt share_history
+setopt hist_ignore_dups
+setopt hist_reduce_blanks
+setopt hist_fcntl_lock
+
+# ------------------------------
+# direnv (zsh-native hook)
+# ------------------------------
+if command -v direnv >/dev/null 2>&1; then
+  eval "$(direnv hook zsh)"
+fi
+
+autoload -Uz add-zsh-hook
+
+#every cd into a repo → jumps into tmux
+#add-zsh-hook chpwd twork
+
+# put runtime state/socket under a user-writable dir
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp/xdg-$UID}"
+mkdir -p "$XDG_RUNTIME_DIR"
+chmod 700 "$XDG_RUNTIME_DIR"
+
+# Enable Powerlevel10k instant prompt. Should stay close to the top of ~/.zshrc.
+# Initialization code that may require console input (password prompts, [y/n]
+# confirmations, etc.) must go above this block; everything else may go below.
+if [[ -r "${XDG_CACHE_HOME:-$HOME/.cache}/p10k-instant-prompt-${(%):-%n}.zsh" ]]; then
+  source "${XDG_CACHE_HOME:-$HOME/.cache}/p10k-instant-prompt-${(%):-%n}.zsh"
+fi
+
+# Customize to your needs...
+# To customize prompt, run `p10k configure` or edit ~/.p10k.zsh.
+[[ ! -f ~/.p10k.zsh ]] || source ~/.p10k.zsh
+
+# initialise completions with ZSH's compinit
+autoload -Uz compinit
+
+# goenv direnv
+#export GOENV_ROOT="$HOME/.goenv"
+#export PATH="$GOENV_ROOT/bin:$PATH"
+#eval "$(goenv init -)"
+#export PATH="$GOROOT/bin:$PATH"
+#export PATH="$PATH:$GOPATH/bin"
+export PATH=$PATH:$(go env GOPATH)/bin
+export PATH=$PATH:$HOME/.yt-dlp/bin
+# nvm direnv
+export NVM_DIR="$HOME/.nvm"
+
+[[ -s "$NVM_DIR/nvm.sh" ]] && source "$NVM_DIR/nvm.sh"
+
+# pyenv direnv
+export PYENV_ROOT="$HOME/.pyenv"
+export PATH="$PYENV_ROOT/bin:$PATH"
+eval "$(pyenv init - zsh)"
+eval "$(pyenv virtualenv-init - zsh)"
+if [ -z $VIRTUAL_ENV ]; then pyenv activate vv; fi
+
+export PYENV_VIRTUALENV_DISABLE_PROMPT=1
+
+if [ -z $VIRTUAL_ENV ]; then
+ pyenv activate vv
+fi
+
+# exports
+if [ -z "$GPG_TTY" ]; then
+  export GPG_TTY=$(tty)
+fi
+
+## Tmux
+
+# derive tmux session name from path
+_tsession_name() {
+  local dir="$1"
+  local base hash
+
+  base="$(basename "$dir" | tr '.:/ ' '____')"
+  hash="$(printf "%s" "$dir" | shasum -a 1 | cut -c1-6)"
+
+  echo "${base}-${hash}"
+}
+
+# tmux session per current worktree/project
+twork() {
+  local dir="${1:-$PWD}"
+  local session="$(_tsession_name "$dir")"
+
+  if ! tmux has-session -t "$session" 2>/dev/null; then
+    tmux new-session -d -s "$session" -c "$dir"
+  fi
+
+  if [[ -n "$TMUX" ]]; then
+    tmux switch-client -t "$session"
+  else
+    tmux attach -t "$session"
+  fi
+}
+
+# fuzzy-select a git worktree/project and attach tmux
+tlist() {
+  local session
+
+  session="$(tmux list-sessions -F '#S' 2>/dev/null | fzf)"
+
+  [ -z "$session" ] && return
+
+  if [[ -n "$TMUX" ]]; then
+    tmux switch-client -t "$session"
+  else
+    tmux attach -t "$session"
+  fi
+}
+
+# fuzzy-select tmux session(s) and kill them
+tkill() {
+  local sessions
+
+  sessions="$(
+    tmux list-sessions -F '#S' 2>/dev/null |
+      fzf --multi --prompt='kill tmux session(s)> '
+  )"
+
+  [ -z "$sessions" ] && return
+
+  echo "$sessions" | while IFS= read -r session; do
+    # If you're currently inside the session being killed, switch away first if possible
+    if [[ -n "$TMUX" ]] && [[ "$(tmux display-message -p '#S')" == "$session" ]]; then
+      local fallback
+      fallback="$(
+        tmux list-sessions -F '#S' 2>/dev/null |
+          grep -v "^${session}$" |
+          head -n 1
+      )"
+
+      if [[ -n "$fallback" ]]; then
+        tmux switch-client -t "$fallback"
+      fi
+    fi
+
+    tmux kill-session -t "$session"
+  done
+}
+
+## xcode build and run
+
+# run simulators
+
+_sim_select_device() {
+  local tmpfile="/tmp/sim_devices_$$"
+  
+  xcrun simctl list devices available | awk -F '[()]' '
+    /^-- iOS/ { ios=$0; gsub(/^-- | --$/, "", ios); next }
+    /iPhone|iPad/ && $2 ~ /^[A-F0-9-]+$/ {
+      booted = ($0 ~ /Booted/) ? "🟢" : "⚪"
+      print $2 "\t" booted "\t" $1 "(" ios ")"
+    }
+  ' >| "$tmpfile"
+
+  local selected
+  selected="$(cat "$tmpfile" | fzf --with-nth=2,3 --delimiter='\t' --prompt='Select simulator: ' --height=20 --reverse </dev/tty 2>/dev/tty)"
+  
+  rm -f "$tmpfile"
+  
+  [[ -z "$selected" ]] && return 1
+  echo "$selected" | cut -f1
+}
+
+_sim_build() {
+  set -e
+  WORKTREE_ID="$(basename "$PWD" | sed 's/^capso-app\.//')"
+
+  local SCHEME="Capso"
+  local CONFIG="Debug"
+
+  echo "🔨 Building for iOS Simulator..."
+
+  xcodebuild \
+    -scheme "$SCHEME" \
+    -configuration "$CONFIG" \
+    -destination "generic/platform=iOS Simulator" \
+    CAPSO_LOKI_URL="http://loki.localdev" \
+    build
+
+  local SETTINGS
+  SETTINGS="$(xcodebuild \
+    -scheme "$SCHEME" \
+    -configuration "$CONFIG" \
+    -destination "generic/platform=iOS Simulator" \
+    -showBuildSettings \
+  | tr -d '\r')"
+
+  local APP_PATH
+  APP_PATH="$(printf "%s\n" "$SETTINGS" | awk -F ' = ' '$1 ~ /TARGET_BUILD_DIR/{d=$2} $1 ~ /FULL_PRODUCT_NAME/{n=$2} END{print d "/" n}')"
+
+  BUNDLE_ID="$(/usr/libexec/PlistBuddy -c 'Print:CFBundleIdentifier' "$APP_PATH/Info.plist" 2>/dev/null || true)"
+
+  echo "APP_PATH=$APP_PATH"
+  echo "BUNDLE_ID=$BUNDLE_ID"
+
+  [[ ! -d "$APP_PATH" ]] && echo "❌ App not found at $APP_PATH" && return 1
+  [[ -z "$BUNDLE_ID" ]] && echo "❌ Bundle id empty" && return 1
+
+  export _SIM_APP_PATH="$APP_PATH"
+  export _SIM_BUNDLE_ID="$BUNDLE_ID"
+  export _SIM_WORKTREE_ID="$WORKTREE_ID"
+}
+
+_sim_install_and_run() {
+  local UDID="$1"
+
+  if ! xcrun simctl list devices booted | grep -q "$UDID"; then
+    echo "📱 Booting simulator $UDID..."
+    xcrun simctl boot "$UDID"
+  fi
+
+  open -a Simulator >/dev/null 2>&1 || true
+  xcrun simctl bootstatus "$UDID" -b
+
+  xcrun simctl terminate "$UDID" "$_SIM_BUNDLE_ID" >/dev/null 2>&1 || true
+  xcrun simctl install "$UDID" "$_SIM_APP_PATH"
+
+  xcrun simctl spawn "$UDID" launchctl setenv CAPSO_LOKI_URL "http://loki.localdev"
+  xcrun simctl spawn "$UDID" launchctl setenv CAPSO_WORKTREE_ID "$_SIM_WORKTREE_ID"
+  xcrun simctl launch --console "$UDID" "$_SIM_BUNDLE_ID"
+}
+
+runsim() {
+  local tmpfile="/tmp/sim_devices_$$"
+  local outfile="/tmp/sim_selected_$$"
+  local buildvars="/tmp/sim_buildvars_$$"
+  
+  # Get device list
+  xcrun simctl list devices available | awk -F '[()]' '
+    /^-- iOS/ { ios=$0; gsub(/^-- | --$/, "", ios); next }
+    /iPhone|iPad/ && $2 ~ /^[A-F0-9-]+$/ {
+      booted = ($0 ~ /Booted/) ? "🟢" : "⚪"
+      print $2 "\t" booted "\t" $1 "(" ios ")"
+    }
+  ' >| "$tmpfile"
+
+  # Select - NO subshell, direct to files
+  fzf --with-nth=2,3 --delimiter='\t' --prompt='Select simulator: ' --height=20 --reverse --cycle < "$tmpfile" >| "$outfile"
+  
+  local udid
+  udid="$(cut -f1 "$outfile")"
+  rm -f "$tmpfile" "$outfile"
+  
+  [[ -z "$udid" ]] && return 1
+
+  # Boot if needed
+  if ! xcrun simctl list devices booted | grep -q "$udid"; then
+    echo "📱 Booting simulator..."
+    xcrun simctl boot "$udid"
+    open -a Simulator >/dev/null 2>&1 || true
+    xcrun simctl bootstatus "$udid" -b
+  fi
+
+  # Build
+  set -o pipefail
+  (
+    _sim_build || exit 1
+    printf 'APP_PATH=%q\n' "$_SIM_APP_PATH" > "$buildvars"
+    printf 'BUNDLE_ID=%q\n' "$_SIM_BUNDLE_ID" >> "$buildvars"
+    printf 'WORKTREE_ID=%q\n' "$_SIM_WORKTREE_ID" >> "$buildvars"
+  ) 2>&1 | xcbeautify --quiet || return 1
+
+  source "$buildvars"
+  rm -f "$buildvars"
+  
+  _SIM_APP_PATH="$APP_PATH"
+  _SIM_BUNDLE_ID="$BUNDLE_ID"
+  _SIM_WORKTREE_ID="$WORKTREE_ID"
+
+  xcrun simctl terminate "$udid" "$_SIM_BUNDLE_ID" >/dev/null 2>&1 || true
+  xcrun simctl install "$udid" "$_SIM_APP_PATH"
+
+  xcrun simctl spawn "$udid" launchctl setenv CAPSO_LOKI_URL "http://loki.localdev"
+  xcrun simctl spawn "$udid" launchctl setenv CAPSO_WORKTREE_ID "$_SIM_WORKTREE_ID"
+  xcrun simctl launch --console "$udid" "$_SIM_BUNDLE_ID"
+}
+
+buildsim() {
+  set -o pipefail
+  _sim_build 2>&1 | xcbeautify --quiet
+}
+
+testsim() {
+  local UDID
+  local DEFAULT_UDID="4333BE72-E2B4-4828-B02C-0C1F258BD912"
+  if [[ -n "$TESTSIM_UDID" ]]; then
+    UDID="$TESTSIM_UDID"
+  elif [[ -n "$TESTSIM_DEVICE" ]]; then
+    UDID="$(xcrun simctl list devices | awk -F '[()]' -v name="$TESTSIM_DEVICE" '$0 ~ name && ($0 ~ "Booted" || $0 ~ "Shutdown") {print $2; exit}')"
+  else
+    UDID="$DEFAULT_UDID"
+  fi
+  [[ -z "$UDID" ]] && echo "❌ No simulator found (set TESTSIM_UDID or TESTSIM_DEVICE)" && return 1
+
+  # Auto-boot the target simulator if needed
+  xcrun simctl boot "$UDID" >/dev/null 2>&1 || true
+  xcrun simctl bootstatus "$UDID" -b >/dev/null 2>&1 || true
+
+  local SCHEME="Capso"
+  local CONFIG="Debug"
+
+  set -o pipefail
+  xcodebuild \
+    -scheme "$SCHEME" \
+    -configuration "$CONFIG" \
+    -destination "platform=iOS Simulator,id=$UDID" \
+    CAPSO_LOKI_URL="http://loki.localdev" \
+    test 2>&1 | xcbeautify --quiet
+}
+
+# run device
+run_device() {
+  WORKTREE_ID="$(basename "$PWD" | sed 's/^capso-app\.//')"
+
+  local MODE="${1:-default}"          # default | local
+  local DEVICE_OVERRIDE="${2:-}"      # ✅ NEW: accept device override from arg #2
+
+  local SCHEME="Capso"
+  local CONFIG="Debug"
+
+  local DEFAULT_DEVICE_UUID="21BC6C1D-EC8E-56B9-85CE-E733E2C2EE5F"
+  local DEVICE_UUID="${DEVICE_OVERRIDE:-$DEFAULT_DEVICE_UUID}"
+
+  local DERIVED_DATA_FLAG=()
+  if [[ "$MODE" == "local" ]]; then
+    local DERIVED_DATA="$PWD/.deriveddata/device-local"
+    echo "🧪 Local device mode: derivedData=$DERIVED_DATA"
+    DERIVED_DATA_FLAG=(-derivedDataPath "$DERIVED_DATA")
+  fi
+
+  echo "📱 Running on device $DEVICE_UUID (Wi-Fi via devicectl)"
+
+  # ✅ NEW: fail fast if build fails
+  xcodebuild \
+    -scheme "$SCHEME" \
+    -configuration "$CONFIG" \
+    -destination "generic/platform=iOS" \
+    "${DERIVED_DATA_FLAG[@]}" \
+    build || return $?
+
+  local SETTINGS
+  SETTINGS="$(xcodebuild \
+    -scheme "$SCHEME" \
+    -configuration "$CONFIG" \
+    -destination "generic/platform=iOS" \
+    "${DERIVED_DATA_FLAG[@]}" \
+    -showBuildSettings | tr -d '\r')" || return $?
+
+  local APP_PATH
+  APP_PATH="$(printf "%s\n" "$SETTINGS" | awk -F ' = ' '
+    $1 ~ /TARGET_BUILD_DIR/{d=$2}
+    $1 ~ /FULL_PRODUCT_NAME/{n=$2}
+    END{print d "/" n}
+  ')"
+
+  local BUNDLE_ID
+  BUNDLE_ID="$(/usr/libexec/PlistBuddy -c 'Print:CFBundleIdentifier' "$APP_PATH/Info.plist" 2>/dev/null || true)"
+
+  echo "APP_PATH=$APP_PATH"
+  echo "BUNDLE_ID=$BUNDLE_ID"
+
+  [[ ! -d "$APP_PATH" ]] && echo "❌ App not found at $APP_PATH" && return 1
+  [[ -z "$BUNDLE_ID" ]] && echo "❌ Bundle id empty" && return 1
+
+  local ENV_JSON
+  ENV_JSON="$(jq -nc \
+    --arg url "http://loki.localdev/" \
+    --arg wid "$WORKTREE_ID" \
+    '{CAPSO_LOKI_URL:$url, CAPSO_WORKTREE_ID:$wid}')" || return $?
+
+  echo "🚀 Installing to $DEVICE_UUID"
+  # ✅ NEW: stop if install fails
+  xcrun devicectl device install app --device "$DEVICE_UUID" "$APP_PATH"
+  local install_rc=$?
+  if (( install_rc != 0 )); then
+    echo "❌ Install failed (rc=$install_rc). Not attempting launch."
+    return $install_rc
+  fi
+
+  echo "🏁 Launching $BUNDLE_ID on $DEVICE_UUID"
+  xcrun devicectl device process launch \
+    --device "$DEVICE_UUID" \
+    --environment-variables "$ENV_JSON" \
+    "$BUNDLE_ID"
+  local launch_rc=$?
+  if (( launch_rc != 0 )); then
+    echo "❌ Launch failed (rc=$launch_rc)."
+    return $launch_rc
+  fi
+
+  return 0
+}
+
+# ✅ NEW: zsh-safe wrapper that returns the real exit code of run_device
+rundev() {
+  set -o pipefail
+  run_device "$@" 2>&1 | xcbeautify --quiet
+  local rc=${pipestatus[1]}   # ✅ zsh: exit code of run_device (left side)
+  return $rc
+}
+
+rundevexu1() {
+  local EXU_DEVICE_UUID="D0069932-283D-5C38-A8EC-98EDF24030D9"
+  set -o pipefail
+  run_device "${1:-default}" "$EXU_DEVICE_UUID" 2>&1 | xcbeautify --quiet
+  local rc=${pipestatus[1]}   # ✅ zsh: exit code of run_device (left side)
+  return $rc
+}
+
+rundevexu2() {
+  local EXU_DEVICE_UUID="AA805E94-2876-5C22-86C9-050F174ACF01"
+  set -o pipefail
+  run_device "${1:-default}" "$EXU_DEVICE_UUID" 2>&1 | xcbeautify --quiet
+  local rc=${pipestatus[1]}   # ✅ zsh: exit code of run_device (left side)
+  return $rc
+}
+
+# optional: nice per-device prefix so logs don't mix unreadably
+_run_exu_one() {
+  local mode="$1"
+  local uuid="$2"
+  local tag="$3"
+
+  setopt localoptions pipefail
+
+  run_device "$mode" "$uuid" 2>&1 \
+    | xcbeautify --quiet \
+    | sed -u "s/^/[$tag] /"
+
+  # run_device is the LEFT side of the pipeline => pipestatus[1]
+  exit ${pipestatus[1]}
+}
+
+rundevexu() {
+  local mode="${1:-default}"
+
+  local exu1="D0069932-283D-5C38-A8EC-98EDF24030D9"
+  local exu2="AA805E94-2876-5C22-86C9-050F174ACF01"
+
+  # run both concurrently
+  _run_exu_one "$mode" "$exu1" "exu1" & local p1=$!
+  _run_exu_one "$mode" "$exu2" "exu2" & local p2=$!
+
+  # collect exit codes
+  wait $p1; local rc1=$?
+  wait $p2; local rc2=$?
+
+  # return non-zero if either failed (keeps CI/scripts happy)
+  (( rc1 != 0 || rc2 != 0 )) && return 1
+  return 0
+}
+
+export LC_ALL=en_US.UTF-8
+export LANG=en_US.UTF-8
+export BASH_SILENCE_DEPRECATION_WARNING=1
+export OPENAI_API_KEY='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'
+export ANTHROPIC_API_KEY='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'
+export CF_TOKEN='lL-iGeTfxY0F7BtpuQcI0_3BEzOYZYmYWAEvU_-H'
+export BRAVE_API_KEY='BSA9kzeLesumiJI2pes-4-6gyME1dVe'
+export GH_TOKEN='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'
+export GITHUB_PERSONAL_ACCESS_TOKEN="$(security find-generic-password -a $USER -s github-pat -w 2>/dev/null)"
+export CLOUDFLARE_ACCOUNT_ID='84434258b911ea4a4f26f14a37e32aca'
+export CGO_ENABLED=0
+export KUBECONFIG=~/.kube/config
+export DEEPSEEK_API_KEY="sk-d5990450a564461fbcb533365f79c1b8"
+#compdef gt
+###-begin-gt-completions-###
+#
+# yargs command completion script
+#
+# Installation: gt completion >> ~/.zshrc
+#    or gt completion >> ~/.zprofile on OSX.
+#
+_gt_yargs_completions()
+{
+  local reply
+  local si=$IFS
+  IFS=$'
+' reply=($(COMP_CWORD="$((CURRENT-1))" COMP_LINE="$BUFFER" COMP_POINT="$CURSOR" gt --get-yargs-completions "${words[@]}"))
+  IFS=$si
+  _describe 'values' reply
+}
+compdef _gt_yargs_completions gt
+###-end-gt-completions-###
+
+alias nano="$(brew --prefix)/bin/nano"
+alias cfw='npm create cloudflare@latest'
+alias smarthost='ssh root@199.43.207.42'
+alias smarthostk3s='ssh root@147.189.130.114 -p 2222'
+alias kcaf='kubectl apply -f'
+alias kc='kubectl'
+alias ll='ls -la'
+alias userackspacedev="rm -rf $HOME/.kube/config && cp $HOME/.kube/development $HOME/.kube/config"
+alias userackspacesentry="rm -rf $HOME/.kube/config && cp $HOME/.kube/sentry $HOME/.kube/config"
+alias userackspacerancher="rm -rf $HOME/.kube/config && cp $HOME/.kube/rancher $HOME/.kube/config"
+alias userancherdev="rm -rf $HOME/.kube/config && cp $HOME/.kube/rancher-development $HOME/.kube/config"
+alias useranchersentry="rm -rf $HOME/.kube/config && cp $HOME/.kube/rancher-sentry $HOME/.kube/config"
+alias userancherlocal="rm -rf $HOME/.kube/config && cp $HOME/.kube/rancher-local $HOME/.kube/config"
+alias userrancherokedev="rm -rf $HOME/.kube/config && cp $HOME/.kube/rancher-oke-development $HOME/.kube/config"
+alias kcc="kubectl --insecure-skip-tls-verify config use-context"
+alias ghcrlogin="echo $GH_TOKEN | docker login ghcr.io -u connorwang --password-stdin"
+alias wts="wt switch"
+alias wtd="wt remove"
+alias wtl="wt list"
+alias wtm="wt merge"
+alias wtmd="wt merge --no-remove"
+alias wtsn="wt switch --create"
+alias wts="wt switch"
+alias pr="gh pr create --base master --fill"
+alias prw="gh pr create --base master --web --fill"
+alias capsoapp="cd $HOME/Projects/capso-app"
+alias capsoserver="cd $HOME/Projects/capso-consumers"
+alias csall="codex-sessions"
+alias cs="codex resume"
+alias gs="gemini --resume"
+alias loginrancher="helm registry login dp.apps.rancher.io -u wangconnor@gmail.com -p d3ZqY2h5dWl1emx5c3F5b3Z2a29vemttZ29zdWZoaGpkYWh0dHRweHh6cnZucHd5dmdnZXlrb2pwY2d2aHh3Zw=="
+
+wtc() {
+  local BRANCH_NAME="$1"
+
+  if [[ -z "$BRANCH_NAME" ]]; then
+    echo "usage: wtc <feature-name>"
+    return 1
+  fi
+
+  # create & switch worktree
+  wt switch --create "$BRANCH_NAME" || return $?
+
+  # now just reuse twork
+  twork "$PWD"
+
+  # optional indexing
+  # uvx --from git+https://github.com/oraios/serena \
+  #   serena project index \
+  #   --timeout 1000
+}
+
+
+# --- runners (same as before) ---
+
+cc1() {
+  local command_name="cc1"
+
+  #CLAUDE_CODE_DISABLE_TERMINAL_TITLE=1 \
+  CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS=1 \
+  CLAUDE_CODE_NO_FLICKER=1 \
+  TELEGRAM_STATE_DIR="$HOME/.claude1/channels/telegram" \
+  CLAUDE_CONFIG_DIR="$HOME/.claude1" \
+  ENABLE_TOOL_SEARCH=true \
+  command claude "$@"
+}
+
+cc2() {
+  local command_name="cc2"
+
+  #CLAUDE_CODE_DISABLE_TERMINAL_TITLE=1 \
+  CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS=1 \
+  CLAUDE_CODE_NO_FLICKER=1 \
+  TELEGRAM_STATE_DIR="$HOME/.claude2/channels/telegram:" \
+  CLAUDE_CONFIG_DIR="$HOME/.claude2" \
+  ENABLE_TOOL_SEARCH=true \
+  command claude "$@"
+}
+
+# --- helper: dispatch based on .ccrc (now supports yolo) ---
+
+_cc_dispatch() {
+  local mode="$1"   # run | resume
+  shift
+
+  [[ -f .ccrc ]] || { echo "cc: missing .ccrc" >&2; return 2; }
+
+  local which
+  which="$(< .ccrc)"
+  which="${which//$'\r'/}"
+  which="${which//$'\n'/}"
+
+  local resume_args=()
+  [[ "$mode" == "resume" ]] && resume_args+=(--resume)
+
+  case "$which" in
+    cc1)
+      cc1 "${resume_args[@]}" "$@"
+      ;;
+    cc2)
+      cc2 "${resume_args[@]}" "$@"
+      ;;
+    cc1-yolo)
+      cc1 "${resume_args[@]}" --dangerously-skip-permissions "$@"
+      ;;
+    cc2-yolo)
+      cc2 "${resume_args[@]}" --dangerously-skip-permissions "$@"
+      ;;
+    cc1-telegram)
+      cc1 "${resume_args[@]}" --channels plugin:telegram@claude-plugins-official --dangerously-skip-permissions "$@"
+      ;;
+    cc2-telegram)
+      cc2 "${resume_args[@]}" --channels plugin:telegram@claude-plugins-official --dangerously-skip-permissions "$@"
+      ;;
+    *)
+      echo "cc: invalid .ccrc value: '$which' (expected cc1/cc2/cc1-yolo/cc2-yolo/cc1-telegram/cc2-telegram)" >&2
+      return 3
+      ;;
+  esac
+}
+
+# --- helper: choose profile (fzf if available) ---
+
+_cc_choose_profile() {
+  # outputs: cc1, cc2, cc1-yolo, cc2-yolo, cc1-telegram, cc2-telegram
+  if command -v fzf >/dev/null 2>&1; then
+    printf "%s\t%s\n" \
+      "cc1-yolo" "cc1 - yolo (dangerously-skip-permissions)  [$HOME/.claude1]" \
+      "cc2-yolo" "cc2 - yolo (dangerously-skip-permissions)  [$HOME/.claude2]" \
+      "cc1-telegram" "cc2 - telegram (telegram channel enabled)  [$HOME/.claude2]" \
+      "cc2-telegram" "cc2 - telegram (telegram channel enabled)  [$HOME/.claude2]" \
+      "cc1"      "cc1                                   [$HOME/.claude1]" \
+      "cc2"      "cc2                                   [$HOME/.claude2]" \
+    | fzf --prompt="Select Claude profile > " \
+          --delimiter=$'\t' \
+          --with-nth=2 \
+          --height=40% \
+          --reverse \
+          --border \
+          --no-multi \
+    | awk -F $'\t' '{print $1}'
+    return $?
+  fi
+
+  # fallback prompt if fzf missing
+  echo "fzf not found; choose:"
+  echo "  1) cc1-yolo ($HOME/.claude1)  [dangerously-skip-permissions]"
+  echo "  2) cc2-yolo ($HOME/.claude2) [dangerously-skip-permissions]"
+  echo "  3) cc1      ($HOME/.claude1)"
+  echo "  4) cc2      ($HOME/.claude2)"
+  echo "  5) cc1-telegram ($HOME/.claude1)  [telegram-enabled]"
+  echo "  6) cc2-telegram ($HOME/.claude2) [telegram-enabled]"
+  printf "Enter 1-6 (or q to cancel): "
+  local choice
+  read -r choice
+  case "$choice" in
+    1) echo "cc1-yolo" ;;
+    2) echo "cc2-yolo" ;;
+    3) echo "cc1" ;;
+    4) echo "cc2" ;;
+    5) echo "cc1-telegram" ;;
+    6) echo "cc2-telegram" ;;
+    *) return 1 ;;
+  esac
+}
+
+# --- user-facing commands ---
+
+cc() {
+  if [[ -f .ccrc ]]; then
+    _cc_dispatch run "$@"
+    return $?
+  fi
+
+  local selected
+  selected="$(_cc_choose_profile)" || { echo "Cancelled." >&2; return 1; }
+
+  # write selection to .ccrc
+  echo "$selected" > .ccrc
+
+  # run according to .ccrc
+  _cc_dispatch run "$@"
+}
+
+ccs() {
+  [[ -f .ccrc ]] || {
+    echo "ccs: refusing to run because .ccrc is missing in $(pwd)" >&2
+    echo "Run 'cc' first to select and create .ccrc." >&2
+    return 2
+  }
+  _cc_dispatch resume "$@"
+}
+
+
+ccc() {
+  if (( $# == 0 )); then
+    command claude --worktree
+    return $?
+  fi
+
+  # If first arg looks like an option, don't treat it as a name
+  if [[ "$1" == -* ]]; then
+    command claude --worktree "$@"
+    return $?
+  fi
+
+  local name="$1"
+  shift
+  command claude --worktree "$name" "$@"
+}
+
+# Remove old alias if you had it:
+# unalias ccs 2>/dev/null
+
+# .. will already work as 'cd ..' in prezto ZSH
+# Go up two directories
+alias ...='cd ../..'
+# Go up three directories
+alias ....='cd ../../..'
+# Go up four directories
+alias .....='cd ../../../..'
+
+# Go up an abritrary number of directories
+# Use with 'up' or 'up 5' to go up N directories
+function up {
+    if [[ "$#" < 1 ]] ; then
+        cd ..
+    else
+        CDSTR=""
+        for i in {1..$1} ; do
+            CDSTR="../$CDSTR"
+        done
+        cd $CDSTR
+    fi
+}
+
+# Colorized CAT!
+alias ccat='pygmentize -g'
+
+
+export ITERM_SHELL_INTEGRATION_INSTALLED=Yes
+export FLYCTL_INSTALL="$HOME/.fly"
+export PATH="$FLYCTL_INSTALL/bin:$PATH"
+export PATH="$HOME/.exograph/bin:$PATH"
+
+
+
+# Added by Antigravity
+export PATH="/Users/cwang/.antigravity/antigravity/bin:$PATH"
+export PATH="/opt/homebrew/opt/postgresql@17/bin:$PATH"
+
+
+
+if command -v wt >/dev/null 2>&1; then eval "$(command wt config shell init zsh)"; fi
+
+
+# OpenClaw Completion
+_openclaw_comp="${XDG_CACHE_HOME:-$HOME/.cache}/zsh/openclaw-completion.zsh"
+if [[ ! -s "$_openclaw_comp" || "$_openclaw_comp" -ot "$(command -v openclaw)" ]]; then
+  mkdir -p "${_openclaw_comp:h}"
+  openclaw completion --shell zsh >| "$_openclaw_comp" 2>/dev/null
+fi
+source "$_openclaw_comp"
+
+# peon-ping quick controls
+alias peon="bash /Users/cwang/.claude/hooks/peon-ping/peon.sh"
+[ -f /Users/cwang/.claude/hooks/peon-ping/completions.bash ] && source /Users/cwang/.claude/hooks/peon-ping/completions.bash
+
+
+
+# Added by LM Studio CLI (lms)
+export PATH="$PATH:/Users/cwang/.lmstudio/bin"
+# End of LM Studio CLI section
+
